@@ -1,0 +1,37 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "coordinator_message_threads",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "workerUid",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "coordinatorUid",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "regionId",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "coordinator_message_threads",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "coordinatorUid",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "regionId",
+          "order": "ASCENDING"
+        }
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}

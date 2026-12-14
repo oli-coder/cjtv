@@ -1,0 +1,120 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Authenticated user profile and role claim mapping.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID" },
+        "email": { "type": "string", "description": "User email address" },
+        "displayName": { "type": "string", "description": "Full name" },
+        "role": { "type": "string", "enum": ["SUPER_ADMIN", "COORDINATOR", "STAFF", "MEMBER"], "description": "Firebase custom role claim" },
+        "appointedTerritory": { "type": "string", "description": "Territory if coordinator" },
+        "createdAt": { "type": "string", "description": "Creation timestamp" }
+      },
+      "required": ["uid", "email", "role"]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Secure record of elevated role claim to verify server-side rules.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Admin UID" },
+        "role": { "type": "string", "enum": ["SUPER_ADMIN", "COORDINATOR", "STAFF"], "description": "Elevated claim role" },
+        "assignedBy": { "type": "string", "description": "Super admin UID who assigned role" },
+        "assignedAt": { "type": "string", "description": "Timestamp when claim was assigned" }
+      },
+      "required": ["uid", "role", "assignedBy"]
+    },
+    "Member": {
+      "title": "Member",
+      "description": "Church member or 300k evangelist record.",
+      "type": "object",
+      "properties": {
+        "memberId": { "type": "string", "description": "Member ID" },
+        "firstName": { "type": "string", "maxLength": 100 },
+        "lastName": { "type": "string", "maxLength": 100 },
+        "email": { "type": "string", "maxLength": 150 },
+        "phone": { "type": "string", "maxLength": 50 },
+        "membershipType": { "type": "string", "enum": ["MEMBER", "VISITOR", "STAFF", "300K_WORKER"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "NEEDS_FOLLOW_UP", "FIRST_TIME_VISITOR", "EVANGELIST_CAPTAIN", "PENDING_APPROVAL"] },
+        "workerApprovalStatus": { "type": "string", "enum": ["APPROVED", "PENDING_APPROVAL", "REJECTED"] },
+        "growthStage": { "type": "string" },
+        "city": { "type": "string" },
+        "country": { "type": "string" },
+        "givingYTD": { "type": "number" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["memberId", "firstName", "lastName", "email", "membershipType", "status"]
+    },
+    "SoulHarvest": {
+      "title": "SoulHarvest",
+      "description": "Verified soul harvest registration entry towards the 1 Billion Souls mandate.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "soulName": { "type": "string", "maxLength": 150 },
+        "phone": { "type": "string", "maxLength": 50 },
+        "decisionType": { "type": "string" },
+        "city": { "type": "string" },
+        "country": { "type": "string" },
+        "workerId": { "type": "string" },
+        "workerName": { "type": "string" },
+        "squadId": { "type": "string" },
+        "status": { "type": "string", "enum": ["VERIFIED", "FLAGGED_DUPLICATE", "PENDING_REVIEW"] },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "soulName", "phone", "decisionType", "city", "country", "workerId", "status"]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "Financial donation or bookstore purchase record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "userName": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "type": { "type": "string", "enum": ["DONATION", "STORE_PURCHASE"] },
+        "category": { "type": "string" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string" },
+        "paymentGateway": { "type": "string" },
+        "status": { "type": "string" },
+        "taxReceiptNumber": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "userId", "type", "amount", "currency", "status", "taxReceiptNumber"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "User accounts with synchronized custom claim roles."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Authoritative Super Admin role assignments."
+    },
+    "/coordinators/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Authoritative Global Coordinator role assignments appointed by Super Admin."
+    },
+    "/staff/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Authoritative Staff role assignments."
+    },
+    "/members/{memberId}": {
+      "schema": { "$ref": "#/entities/Member" },
+      "description": "Church membership and 300,000 evangelist directory."
+    },
+    "/soul_harvests/{harvestId}": {
+      "schema": { "$ref": "#/entities/SoulHarvest" },
+      "description": "1 Billion Souls field harvest entries."
+    },
+    "/transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/Transaction" },
+      "description": "Confidential financial ledger and tax deductible donation records."
+    }
+  }
+}

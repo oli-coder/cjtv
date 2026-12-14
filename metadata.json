@@ -1,0 +1,8 @@
+{
+  "name": "Christ Jesus Life International Church (CJ Church) — Addis Ababa",
+  "description": "Unified church operating ecosystem and 1 Billion Souls / 300,000 Evangelist Army operations engine for Christ Jesus Life International Church (CJ Church / Christ Jesus TV) in Addis Ababa, Ethiopia.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

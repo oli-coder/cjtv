@@ -1,0 +1,1069 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny-all catch-all rule
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global helper primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // A Firebase Auth email may have one trusted role assignment in Firestore.
+    function hasAssignedRole() {
+      return isSignedIn() &&
+        request.auth.token.email is string &&
+        exists(/databases/$(database)/documents/user_roles/$(request.auth.token.email.lower()));
+    }
+
+    function effectiveRole() {
+      return !isSignedIn()
+        ? 'MEMBER'
+        : hasAssignedRole()
+          ? get(/databases/$(database)/documents/user_roles/$(request.auth.token.email.lower())).data.role
+          : request.auth.token.get('role', '') == 'SUPER_ADMIN' ||
+            exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+            ? 'SUPER_ADMIN'
+            : request.auth.token.get('role', '') == 'COORDINATOR' ||
+              exists(/databases/$(database)/documents/coordinators/$(request.auth.uid))
+              ? 'COORDINATOR'
+              : request.auth.token.get('role', '') == 'FIELD_WORKER' ||
+                exists(/databases/$(database)/documents/field_workers/$(request.auth.uid))
+                ? 'FIELD_WORKER'
+                : request.auth.token.get('role', '') == 'STAFF' ||
+                exists(/databases/$(database)/documents/staff/$(request.auth.uid))
+                ? 'STAFF'
+                : 'MEMBER';
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn() && effectiveRole() == 'SUPER_ADMIN';
+    }
+
+    function isCoordinator() {
+      return isSignedIn() && (
+        isSuperAdmin() ||
+        effectiveRole() == 'COORDINATOR' ||
+        (!hasAssignedRole() && (
+          request.auth.token.get('role', '') == 'COORDINATOR' ||
+          exists(/databases/$(database)/documents/coordinators/$(request.auth.uid))
+        ))
+      );
+    }
+
+    function isDirectoryStaff() {
+      return isSignedIn() && (
+        effectiveRole() == 'SUPER_ADMIN' ||
+        effectiveRole() == 'STAFF'
+      );
+    }
+
+    function coordinatorTerritoryId() {
+      return hasAssignedRole()
+        ? get(/databases/$(database)/documents/user_roles/$(request.auth.token.email.lower())).data.appointedTerritoryId
+        : null;
+    }
+
+    function coordinatorTerritoryIds() {
+      return hasAssignedRole() &&
+        get(/databases/$(database)/documents/user_roles/$(request.auth.token.email.lower())).data.assignedTerritoryIds is list
+        ? get(/databases/$(database)/documents/user_roles/$(request.auth.token.email.lower())).data.assignedTerritoryIds
+        : coordinatorTerritoryId() is string ? [coordinatorTerritoryId()] : [];
+    }
+
+    function coordinatorHasTerritory(territoryId) {
+      return isSignedIn() &&
+        effectiveRole() == 'COORDINATOR' &&
+        hasAssignedRole() &&
+        coordinatorTerritoryIds().hasAny([territoryId]) &&
+        exists(/databases/$(database)/documents/coordinator_territories/$(territoryId));
+    }
+
+    function isScopedCoordinator() {
+      return isSignedIn() &&
+        effectiveRole() == 'COORDINATOR' &&
+        hasAssignedRole() &&
+        coordinatorTerritoryIds().size() > 0;
+    }
+
+    function isFieldWorker() {
+      return isSignedIn() && effectiveRole() == 'FIELD_WORKER';
+    }
+
+    function isLocationLeader(locationId) {
+      let locationPath = /databases/$(database)/documents/church_locations/$(locationId);
+      return isSignedIn() &&
+        exists(locationPath) &&
+        (
+          (('leaderUid' in get(locationPath).data) &&
+            get(locationPath).data.leaderUid == request.auth.uid) ||
+          (('leaderEmail' in get(locationPath).data) &&
+            request.auth.token.email is string &&
+            get(locationPath).data.leaderEmail == request.auth.token.email.lower())
+        );
+    }
+
+    function hasBibleStudyAccess(locationId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/bible_study_memberships/$(locationId + '_' + request.auth.uid));
+    }
+
+    function fieldWorkerHasTerritory(territoryId) {
+      return isFieldWorker() &&
+        exists(/databases/$(database)/documents/field_workers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/field_workers/$(request.auth.uid)).data.regionIds is list &&
+        get(/databases/$(database)/documents/field_workers/$(request.auth.uid)).data.regionIds.hasAny([territoryId]);
+    }
+
+    function fieldWorkerCanMessageCoordinator(coordinatorUid, territoryId) {
+      let contactPath = /databases/$(database)/documents/coordinator_region_contacts/$(territoryId)/coordinators/$(coordinatorUid);
+      return fieldWorkerHasTerritory(territoryId) &&
+        exists(contactPath) &&
+        get(contactPath).data.uid == coordinatorUid &&
+        get(contactPath).data.email is string &&
+        exists(/databases/$(database)/documents/user_roles/$(get(contactPath).data.email.lower())) &&
+        get(/databases/$(database)/documents/user_roles/$(get(contactPath).data.email.lower())).data.role == 'COORDINATOR' &&
+        get(/databases/$(database)/documents/user_roles/$(get(contactPath).data.email.lower())).data.assignedTerritoryIds is list &&
+        get(/databases/$(database)/documents/user_roles/$(get(contactPath).data.email.lower())).data.assignedTerritoryIds.hasAny([territoryId]);
+    }
+
+    function canAccessCoordinatorMessageThread(data) {
+      return isSignedIn() && (
+        (
+          isFieldWorker() &&
+          data.workerUid == request.auth.uid &&
+          fieldWorkerCanMessageCoordinator(data.coordinatorUid, data.regionId)
+        ) ||
+        (
+          isCoordinator() &&
+          data.coordinatorUid == request.auth.uid &&
+          coordinatorHasTerritory(data.regionId)
+        )
+      );
+    }
+
+    function messageMatchesThread(threadId, threadData) {
+      let messagePath = /databases/$(database)/documents/coordinator_message_threads/$(threadId)/messages/$(threadData.lastMessageId);
+      return threadData.lastMessageId is string &&
+        existsAfter(messagePath) &&
+        getAfter(messagePath).data.senderUid == request.auth.uid &&
+        getAfter(messagePath).data.body == threadData.lastMessage &&
+        getAfter(messagePath).data.createdAt == request.time;
+    }
+
+    function ownsCoordinatorMember(data) {
+      return isScopedCoordinator() &&
+        data.createdByUid == request.auth.uid &&
+        data.createdTerritoryId is string &&
+        coordinatorHasTerritory(data.createdTerritoryId) &&
+        data.createdTerritory == get(/databases/$(database)/documents/coordinator_territories/$(data.createdTerritoryId)).data.name;
+    }
+
+    function hasValidCoordinatorTerritory(data) {
+      return data.role == 'COORDINATOR' &&
+        data.assignedTerritoryIds is list &&
+        (
+          data.assignedTerritoryIds.size() == 0 ||
+          (
+            data.appointedTerritory is string &&
+            data.appointedTerritoryId is string &&
+            data.assignedTerritoryIds.hasAny([data.appointedTerritoryId]) &&
+            exists(/databases/$(database)/documents/coordinator_territories/$(data.appointedTerritoryId)) &&
+            get(/databases/$(database)/documents/coordinator_territories/$(data.appointedTerritoryId)).data.name ==
+              data.appointedTerritory
+          )
+        );
+    }
+
+    function coordinatorCanAssignWorker(data) {
+      return isCoordinator() &&
+        data.role == 'FIELD_WORKER' &&
+        data.coordinatorUid == request.auth.uid &&
+        data.assignedTerritoryIds is list &&
+        data.assignedTerritoryIds.size() > 0 &&
+        data.assignedTerritoryIds.hasOnly(coordinatorTerritoryIds());
+    }
+
+    function workerReportInAssignedTerritory(data) {
+      return data.regionId is string &&
+        fieldWorkerHasTerritory(data.regionId) &&
+        data.workerId == request.auth.uid &&
+        data.submittedByRole == 'FIELD_WORKER' &&
+        data.status in ['PENDING_REVIEW', 'FLAGGED_DUPLICATE'];
+    }
+
+    function isValidSoulReport(harvestId, data) {
+      return data.id == harvestId &&
+        data.soulName is string &&
+        data.soulName.size() > 0 &&
+        data.soulName.size() <= 120 &&
+        data.phone is string &&
+        data.phone.size() > 0 &&
+        data.phone.size() <= 40 &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 254)) &&
+        data.ageGroup in ['TEEN', 'YOUNG_ADULT', 'ADULT', 'SENIOR'] &&
+        data.decisionType in ['FIRST_TIME_SALVATION', 'REDEDICATION', 'HOLY_SPIRIT_BAPTISM', 'PRAYER_HEALING'] &&
+        data.city is string &&
+        data.city.size() > 0 &&
+        data.city.size() <= 100 &&
+        data.country is string &&
+        data.country.size() > 0 &&
+        data.country.size() <= 100 &&
+        data.workerId == request.auth.uid &&
+        data.workerName is string &&
+        data.workerName.size() > 0 &&
+        data.regionId is string &&
+        data.regionName is string &&
+        (!('squadId' in data) || data.squadId is string) &&
+        (!('squadName' in data) || data.squadName is string) &&
+        (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 700000)) &&
+        (!('directoryChoice' in data) ||
+          data.directoryChoice in ['MEMBERS_DIRECTORY', 'OTHER_INSTITUTION']) &&
+        (!('institutionName' in data) ||
+          (data.institutionName is string && data.institutionName.size() <= 120)) &&
+        data.notes is string &&
+        data.notes.size() <= 1000 &&
+        data.createdAt is string &&
+        data.keys().hasOnly([
+          'id',
+          'soulName',
+          'phone',
+          'email',
+          'ageGroup',
+          'decisionType',
+          'city',
+          'country',
+          'workerId',
+          'workerName',
+          'coordinatorUid',
+          'regionId',
+          'regionName',
+          'submittedByRole',
+          'squadId',
+          'squadName',
+          'gpsCoordinates',
+          'notes',
+          'photoUrl',
+          'directoryChoice',
+          'institutionName',
+          'status',
+          'createdAt'
+        ]);
+    }
+
+    function isValidUserRoleAssignment(email, data) {
+      return email == data.email &&
+        data.memberId is string &&
+        data.assignedBy == request.auth.uid &&
+        data.assignedAt == request.time &&
+        data.role in ['SUPER_ADMIN', 'COORDINATOR', 'FIELD_WORKER', 'STAFF', 'MEMBER'] &&
+        data.keys().hasOnly([
+          'memberId',
+          'email',
+          'role',
+          'assignedBy',
+          'assignedAt',
+          'appointedTerritory',
+          'appointedTerritoryId',
+          'assignedTerritoryIds',
+          'assignedTerritories',
+          'coordinatorUid'
+        ]) &&
+        (
+          data.role != 'COORDINATOR' ||
+          hasValidCoordinatorTerritory(data)
+        ) &&
+        (
+          data.role != 'FIELD_WORKER' ||
+          (
+            data.assignedTerritoryIds is list &&
+            (
+              isSuperAdmin() ||
+              (
+                data.assignedTerritoryIds.size() > 0 &&
+                coordinatorCanAssignWorker(data)
+              )
+            )
+          )
+        ) &&
+        (
+          email != request.auth.token.email.lower() ||
+          data.role == 'SUPER_ADMIN'
+        ) &&
+        (
+          !('appointedTerritory' in data) ||
+          (data.appointedTerritory is string &&
+            data.appointedTerritory.size() <= 256)
+        );
+    }
+
+    // Users Collection (Profile & Claims Mirror)
+    match /user_profiles/{userId} {
+      allow get: if isSuperAdmin() || (isSignedIn() && request.auth.uid == userId);
+      allow list: if isSuperAdmin();
+      allow create: if isSignedIn() &&
+        request.auth.uid == userId &&
+        incoming().memberId == userId &&
+        incoming().personalInfo is map &&
+        incoming().personalInfo.email == request.auth.token.email &&
+        incoming().accountType in ['CHURCH_MEMBER', 'HARVEST_PARTICIPANT'] &&
+        incoming().keys().hasOnly([
+          'memberId',
+          'accountType',
+          'personalInfo',
+          'location',
+          'membershipType',
+          'status',
+          'growthStage',
+          'familyId',
+          'familyRole',
+          'ministryGroups',
+          'baptismStatus',
+          'givingYTD',
+          'currency',
+          'createdAt'
+        ]);
+      allow update: if isSuperAdmin() ||
+        (
+          isSignedIn() &&
+          request.auth.uid == userId &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'personalInfo',
+            'location'
+          ])
+        );
+      allow delete: if isSuperAdmin();
+    }
+
+    match /evangelist_applications/{userId} {
+      allow get: if isSuperAdmin() || (isSignedIn() && request.auth.uid == userId);
+      allow list: if isSuperAdmin();
+      allow create: if isSignedIn() &&
+        request.auth.uid == userId &&
+        incoming().memberId == userId &&
+        incoming().personalInfo.email == request.auth.token.email &&
+        incoming().membershipType == '300K_WORKER' &&
+        incoming().status == 'PENDING_APPROVAL' &&
+        incoming().workerApprovalStatus == 'PENDING_APPROVAL' &&
+        incoming().evangelistApplication is map &&
+        incoming().evangelistApplication.testimony is string &&
+        incoming().evangelistApplication.testimony.size() > 0 &&
+        incoming().evangelistApplication.testimony.size() <= 2000 &&
+        incoming().evangelistApplication.zoneOrSubCity is string &&
+        incoming().evangelistApplication.zoneOrSubCity.size() > 0 &&
+        incoming().evangelistApplication.yearsInFaith is int &&
+        incoming().evangelistApplication.yearsInFaith >= 0 &&
+        incoming().evangelistApplication.yearsInFaith <= 100;
+      allow update: if isSuperAdmin() || (
+        isSignedIn() &&
+        request.auth.uid == userId &&
+        existing().workerApprovalStatus == 'REJECTED' &&
+        incoming().memberId == userId &&
+        incoming().personalInfo.email == request.auth.token.email &&
+        incoming().status == 'PENDING_APPROVAL' &&
+        incoming().workerApprovalStatus == 'PENDING_APPROVAL' &&
+        incoming().evangelistApplication.testimony is string &&
+        incoming().evangelistApplication.testimony.size() > 0 &&
+        incoming().evangelistApplication.testimony.size() <= 2000
+      );
+      allow delete: if isSuperAdmin();
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && (request.auth.uid == userId || isDirectoryStaff());
+      allow list: if isSuperAdmin();
+      allow create, update: if isSignedIn() && (
+        (request.auth.uid == userId && (!incoming().keys().hasAny(['role']))) ||
+        isSuperAdmin()
+      );
+      allow delete: if isSuperAdmin();
+    }
+
+    // Role Claims Collections (Authoritative Sources of Truth)
+    match /admins/{userId} {
+      allow read, write: if isSuperAdmin();
+    }
+
+    match /coordinators/{userId} {
+      allow get: if isSuperAdmin() ||
+        (isSignedIn() && request.auth.uid == userId) ||
+        (isFieldWorker() &&
+          exists(/databases/$(database)/documents/field_workers/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/field_workers/$(request.auth.uid)).data.regionIds is list &&
+          resource.data.role == 'COORDINATOR' &&
+          resource.data.assignedTerritoryIds is list &&
+          resource.data.assignedTerritoryIds.hasAny(
+            get(/databases/$(database)/documents/field_workers/$(request.auth.uid)).data.regionIds
+          ));
+      allow list: if isSuperAdmin() || (
+        isFieldWorker() &&
+        exists(/databases/$(database)/documents/field_workers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/field_workers/$(request.auth.uid)).data.regionIds is list &&
+        resource.data.role == 'COORDINATOR' &&
+        resource.data.assignedTerritoryIds is list &&
+        resource.data.assignedTerritoryIds.hasAny(
+          get(/databases/$(database)/documents/field_workers/$(request.auth.uid)).data.regionIds
+        )
+      );
+      allow write: if isSuperAdmin();
+    }
+
+    match /coordinator_region_contacts/{regionId}/coordinators/{coordinatorUid} {
+      allow get, list: if isSuperAdmin() ||
+        fieldWorkerHasTerritory(regionId) ||
+        (isCoordinator() && request.auth.uid == coordinatorUid && coordinatorHasTerritory(regionId));
+      allow create, update: if isCoordinator() &&
+        request.auth.uid == coordinatorUid &&
+        coordinatorHasTerritory(regionId) &&
+        incoming().keys().hasOnly(['uid', 'name', 'email', 'regionId', 'updatedAt']) &&
+        incoming().uid == coordinatorUid &&
+        incoming().name is string &&
+        incoming().name.size() > 0 &&
+        incoming().name.size() <= 120 &&
+        incoming().email == request.auth.token.email.lower() &&
+        incoming().regionId == regionId &&
+        incoming().updatedAt == request.time;
+      allow delete: if isSuperAdmin();
+    }
+
+    match /staff/{userId} {
+      allow read: if isDirectoryStaff();
+      allow write: if isSuperAdmin();
+    }
+
+    // Authenticated users can read only their own assignment; only admins can manage assignments.
+    match /user_roles/{email} {
+      allow get: if isSuperAdmin() || (
+        isSignedIn() &&
+        request.auth.token.email is string &&
+        email == request.auth.token.email.lower()
+      );
+      allow list: if isSuperAdmin();
+      allow create: if (
+        isSuperAdmin() ||
+        coordinatorCanAssignWorker(request.resource.data)
+      ) && isValidUserRoleAssignment(email, request.resource.data);
+      allow update: if (
+        isSuperAdmin() ||
+        (
+          coordinatorCanAssignWorker(request.resource.data) &&
+          existing().role == 'FIELD_WORKER' &&
+          existing().coordinatorUid == request.auth.uid
+        )
+      ) && isValidUserRoleAssignment(email, request.resource.data);
+      allow delete: if isSuperAdmin() && (
+        !isSignedIn() ||
+        !(request.auth.token.email is string) ||
+        email != request.auth.token.email.lower()
+      );
+    }
+
+    // Directory role assignments are writable only by authenticated super admins.
+    match /member_roles/{memberId} {
+      allow get, list: if isSuperAdmin() || (
+        isSignedIn() &&
+        request.auth.token.email is string &&
+        resource.data.email == request.auth.token.email.lower()
+      );
+      allow create, update: if isSuperAdmin() && (
+        !exists(/databases/$(database)/documents/member_archive/$(memberId)) &&
+        request.resource.data.memberId == memberId &&
+        request.resource.data.assignedBy == request.auth.uid &&
+        request.resource.data.assignedAt == request.time &&
+        request.resource.data.role in ['SUPER_ADMIN', 'COORDINATOR', 'FIELD_WORKER', 'STAFF', 'MEMBER'] &&
+        request.resource.data.email is string &&
+        request.resource.data.email.size() <= 254 &&
+        request.resource.data.keys().hasOnly([
+          'memberId',
+          'email',
+          'role',
+          'assignedBy',
+          'assignedAt',
+          'appointedTerritory',
+          'appointedTerritoryId',
+          'assignedTerritoryIds',
+          'assignedTerritories',
+          'coordinatorUid'
+        ]) &&
+        (
+          request.resource.data.role != 'COORDINATOR' ||
+          hasValidCoordinatorTerritory(request.resource.data)
+        ) &&
+        (
+          request.resource.data.email != request.auth.token.email ||
+          request.resource.data.role == 'SUPER_ADMIN'
+        ) &&
+        (
+          !('appointedTerritory' in request.resource.data) ||
+          (request.resource.data.appointedTerritory is string &&
+            request.resource.data.appointedTerritory.size() <= 256)
+        )
+      );
+      allow delete: if isSuperAdmin();
+    }
+
+    match /coordinator_territories/{territoryId} {
+      allow read: if isSuperAdmin() ||
+        coordinatorHasTerritory(territoryId) ||
+        fieldWorkerHasTerritory(territoryId);
+      allow create: if isSuperAdmin() &&
+        request.resource.data.keys().hasOnly(['name', 'createdBy', 'createdAt']) &&
+        request.resource.data.name is string &&
+        request.resource.data.name.size() > 0 &&
+        request.resource.data.name.size() <= 100 &&
+        request.resource.data.createdBy == request.auth.uid &&
+        request.resource.data.createdAt == request.time;
+      allow update, delete: if isSuperAdmin();
+    }
+
+    match /church_locations/{locationId} {
+      allow read: if isSignedIn();
+      allow create: if isSuperAdmin() &&
+        incoming().id == locationId &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().name is string &&
+        incoming().name.size() > 0 &&
+        incoming().name.size() <= 100 &&
+        incoming().city is string &&
+        incoming().city.size() > 0 &&
+        incoming().country is string &&
+        incoming().country.size() > 0;
+      allow update: if isSuperAdmin() ||
+        (
+          isLocationLeader(locationId) &&
+          incoming().id == existing().id &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().leaderUid == existing().leaderUid &&
+          incoming().leaderEmail == existing().leaderEmail &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'address', 'city', 'country', 'description',
+            'meetingSchedule', 'contactPhone'
+          ])
+        );
+      allow delete: if isSuperAdmin();
+    }
+
+    match /location_applications/{applicationId} {
+      allow get, list: if isSuperAdmin() ||
+        (isSignedIn() && resource.data.memberUid == request.auth.uid) ||
+        (isSignedIn() && resource.data.leaderUid == request.auth.uid) ||
+        (isSignedIn() && request.auth.token.email is string &&
+          resource.data.leaderEmail == request.auth.token.email.lower());
+      allow create: if isSignedIn() &&
+        effectiveRole() == 'MEMBER' &&
+        incoming().keys().hasOnly([
+          'id', 'locationId', 'locationName', 'memberUid', 'memberName',
+          'memberEmail', 'leaderUid', 'leaderEmail', 'status', 'createdAt'
+        ]) &&
+        incoming().id == applicationId &&
+        incoming().memberUid == request.auth.uid &&
+        incoming().memberEmail == request.auth.token.email.lower() &&
+        incoming().memberName is string &&
+        incoming().memberName.size() > 0 &&
+        incoming().memberName.size() <= 120 &&
+        incoming().locationId is string &&
+        incoming().locationName is string &&
+        incoming().status == 'PENDING' &&
+        incoming().createdAt is string &&
+        exists(/databases/$(database)/documents/church_locations/$(incoming().locationId)) &&
+        incoming().locationName ==
+          get(/databases/$(database)/documents/church_locations/$(incoming().locationId)).data.name &&
+        incoming().leaderUid ==
+          get(/databases/$(database)/documents/church_locations/$(incoming().locationId)).data.leaderUid &&
+        incoming().leaderEmail ==
+          get(/databases/$(database)/documents/church_locations/$(incoming().locationId)).data.leaderEmail;
+      allow update: if isLocationLeader(existing().locationId) &&
+        incoming().id == existing().id &&
+        incoming().locationId == existing().locationId &&
+        incoming().memberUid == existing().memberUid &&
+        existing().status == 'PENDING' &&
+        incoming().status in ['APPROVED', 'REJECTED'] &&
+        incoming().reviewedBy == request.auth.uid &&
+        incoming().reviewedAt is string &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'reviewedAt', 'reviewedBy'
+        ]);
+      allow delete: if isSuperAdmin();
+    }
+
+    match /bible_study_requests/{requestId} {
+      allow get, list: if isSuperAdmin() ||
+        (isSignedIn() && resource.data.memberUid == request.auth.uid) ||
+        (isSignedIn() && resource.data.leaderUid == request.auth.uid) ||
+        (isSignedIn() && request.auth.token.email is string &&
+          resource.data.leaderEmail == request.auth.token.email.lower());
+      allow create: if isSignedIn() &&
+        effectiveRole() == 'MEMBER' &&
+        incoming().keys().hasOnly([
+          'id', 'locationId', 'locationName', 'locationApplicationId',
+          'memberUid', 'memberName', 'memberEmail', 'leaderUid',
+          'leaderEmail', 'status', 'createdAt'
+        ]) &&
+        incoming().id == requestId &&
+        incoming().memberUid == request.auth.uid &&
+        incoming().memberEmail == request.auth.token.email.lower() &&
+        incoming().memberName is string &&
+        incoming().memberName.size() > 0 &&
+        incoming().memberName.size() <= 120 &&
+        incoming().locationId is string &&
+        incoming().locationName is string &&
+        incoming().status == 'PENDING' &&
+        incoming().createdAt is string &&
+        exists(/databases/$(database)/documents/church_locations/$(incoming().locationId)) &&
+        incoming().locationName ==
+          get(/databases/$(database)/documents/church_locations/$(incoming().locationId)).data.name &&
+        incoming().leaderUid ==
+          get(/databases/$(database)/documents/church_locations/$(incoming().locationId)).data.leaderUid &&
+        incoming().leaderEmail ==
+          get(/databases/$(database)/documents/church_locations/$(incoming().locationId)).data.leaderEmail &&
+        exists(/databases/$(database)/documents/location_applications/$(incoming().locationApplicationId)) &&
+        get(/databases/$(database)/documents/location_applications/$(incoming().locationApplicationId)).data.memberUid == request.auth.uid &&
+        get(/databases/$(database)/documents/location_applications/$(incoming().locationApplicationId)).data.locationId == incoming().locationId &&
+        get(/databases/$(database)/documents/location_applications/$(incoming().locationApplicationId)).data.status == 'APPROVED';
+      allow update: if isLocationLeader(existing().locationId) &&
+        incoming().id == existing().id &&
+        incoming().locationId == existing().locationId &&
+        incoming().memberUid == existing().memberUid &&
+        existing().status == 'PENDING' &&
+        incoming().status in ['APPROVED', 'REJECTED'] &&
+        incoming().reviewedBy == request.auth.uid &&
+        incoming().reviewedAt is string &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'reviewedAt', 'reviewedBy'
+        ]);
+      allow delete: if isSuperAdmin();
+    }
+
+    match /bible_study_memberships/{membershipId} {
+      allow get, list: if isSuperAdmin() ||
+        (isSignedIn() && resource.data.memberUid == request.auth.uid) ||
+        (isSignedIn() && resource.data.leaderUid == request.auth.uid);
+      allow create: if isLocationLeader(incoming().locationId) &&
+        incoming().id == membershipId &&
+        membershipId == incoming().locationId + '_' + incoming().memberUid &&
+        incoming().leaderUid == request.auth.uid &&
+        incoming().memberUid is string &&
+        incoming().requestId is string &&
+        incoming().approvedAt is string &&
+        existsAfter(/databases/$(database)/documents/bible_study_requests/$(incoming().requestId)) &&
+        getAfter(/databases/$(database)/documents/bible_study_requests/$(incoming().requestId)).data.status == 'APPROVED' &&
+        getAfter(/databases/$(database)/documents/bible_study_requests/$(incoming().requestId)).data.locationId == incoming().locationId &&
+        getAfter(/databases/$(database)/documents/bible_study_requests/$(incoming().requestId)).data.memberUid == incoming().memberUid &&
+        getAfter(/databases/$(database)/documents/bible_study_requests/$(incoming().requestId)).data.reviewedBy == request.auth.uid &&
+        getAfter(/databases/$(database)/documents/bible_study_requests/$(incoming().requestId)).data.leaderUid == request.auth.uid;
+      allow delete: if isSuperAdmin() ||
+        isLocationLeader(existing().locationId) ||
+        (existing().changeRequestId is string &&
+          exists(/databases/$(database)/documents/bible_study_change_requests/$(existing().changeRequestId)) &&
+          get(/databases/$(database)/documents/bible_study_change_requests/$(existing().changeRequestId)).data.status in ['PENDING', 'APPROVED'] &&
+          get(/databases/$(database)/documents/bible_study_change_requests/$(existing().changeRequestId)).data.toLeaderUid == request.auth.uid);
+      allow update: if isSuperAdmin() ||
+        (incoming().diff(existing()).affectedKeys().hasOnly(['changeRequestId']) &&
+          incoming().changeRequestId is string &&
+          exists(/databases/$(database)/documents/bible_study_change_requests/$(incoming().changeRequestId)) &&
+          get(/databases/$(database)/documents/bible_study_change_requests/$(incoming().changeRequestId)).data.memberUid == existing().memberUid &&
+          get(/databases/$(database)/documents/bible_study_change_requests/$(incoming().changeRequestId)).data.fromLocationId == existing().locationId &&
+          get(/databases/$(database)/documents/bible_study_change_requests/$(incoming().changeRequestId)).data.toLeaderUid == request.auth.uid);
+    }
+
+    match /bible_study_change_requests/{requestId} {
+      allow get, list: if isSuperAdmin() ||
+        (isSignedIn() && resource.data.memberUid == request.auth.uid) ||
+        (isSignedIn() && resource.data.toLeaderUid == request.auth.uid);
+      allow create: if isSignedIn() &&
+        effectiveRole() == 'MEMBER' &&
+        incoming().keys().hasOnly([
+          'id', 'memberUid', 'memberName', 'memberEmail',
+          'fromLocationId', 'fromLocationName', 'fromLeaderUid',
+          'toLocationId', 'toLocationName', 'toLeaderUid', 'toLeaderEmail',
+          'reason', 'status', 'createdAt'
+        ]) &&
+        incoming().id == requestId &&
+        incoming().memberUid == request.auth.uid &&
+        incoming().memberEmail == request.auth.token.email.lower() &&
+        incoming().memberName is string &&
+        incoming().memberName.size() > 0 &&
+        incoming().memberName.size() <= 120 &&
+        incoming().reason is string &&
+        incoming().reason.size() >= 5 &&
+        incoming().reason.size() <= 1000 &&
+        incoming().status == 'PENDING' &&
+        incoming().createdAt is string &&
+        incoming().fromLocationId is string &&
+        incoming().toLocationId is string &&
+        incoming().toLocationId != incoming().fromLocationId &&
+        exists(/databases/$(database)/documents/bible_study_memberships/$(incoming().fromLocationId + '_' + request.auth.uid)) &&
+        exists(/databases/$(database)/documents/church_locations/$(incoming().toLocationId)) &&
+        get(/databases/$(database)/documents/church_locations/$(incoming().toLocationId)).data.leaderUid == incoming().toLeaderUid;
+      allow update: if (isSuperAdmin() ||
+        (isSignedIn() && existing().toLeaderUid == request.auth.uid)) &&
+        incoming().id == existing().id &&
+        incoming().memberUid == existing().memberUid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'reviewedAt', 'reviewedBy'
+        ]) &&
+        existing().status == 'PENDING' &&
+        incoming().status in ['APPROVED', 'REJECTED'] &&
+        incoming().reviewedBy == request.auth.uid &&
+        incoming().reviewedAt is string;
+      allow delete: if isSuperAdmin();
+    }
+
+    match /admin_notifications/{notificationId} {
+      allow get, list: if isSuperAdmin();
+      allow create: if isSignedIn() &&
+        effectiveRole() == 'MEMBER' &&
+        incoming().keys().hasOnly([
+          'id', 'type', 'title', 'message', 'memberUid',
+          'changeRequestId', 'toLeaderUid', 'status', 'createdAt'
+        ]) &&
+        incoming().id == notificationId &&
+        incoming().type == 'BIBLE_STUDY_GROUP_CHANGE' &&
+        incoming().memberUid == request.auth.uid &&
+        incoming().status == 'UNREAD' &&
+        incoming().createdAt is string &&
+        exists(/databases/$(database)/documents/bible_study_change_requests/$(incoming().changeRequestId));
+      allow update: if isSuperAdmin() ||
+        (isSignedIn() && incoming().toLeaderUid == request.auth.uid);
+      allow delete: if isSuperAdmin();
+    }
+
+    match /church_locations/{locationId}/learning_courses/{courseId} {
+      allow get, list: if isSuperAdmin() || hasBibleStudyAccess(locationId);
+      allow create: if isSuperAdmin() &&
+        incoming().id == courseId &&
+        incoming().locationId == locationId &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().title is string &&
+        incoming().title.size() > 0 &&
+        incoming().description is string &&
+        incoming().lessons is list &&
+        incoming().lessons.size() > 0;
+      allow update, delete: if isSuperAdmin();
+    }
+
+    match /course_enrollments/{enrollmentId} {
+      allow get, list: if isSuperAdmin() ||
+        (isSignedIn() && resource.data.memberUid == request.auth.uid);
+      allow create: if isSignedIn() &&
+        incoming().id == enrollmentId &&
+        incoming().memberUid == request.auth.uid &&
+        incoming().courseId is string &&
+        incoming().locationId is string &&
+        exists(/databases/$(database)/documents/church_locations/$(incoming().locationId)/learning_courses/$(incoming().courseId)) &&
+        exists(/databases/$(database)/documents/bible_study_memberships/$(incoming().locationId + '_' + request.auth.uid)) &&
+        incoming().completedLessonIds is list &&
+        incoming().completedLessonIds.size() == 0 &&
+        incoming().enrolledAt is string &&
+        incoming().updatedAt is string;
+      allow update: if isSignedIn() &&
+        existing().memberUid == request.auth.uid &&
+        incoming().id == existing().id &&
+        incoming().memberUid == existing().memberUid &&
+        incoming().courseId == existing().courseId &&
+        incoming().locationId == existing().locationId &&
+        exists(/databases/$(database)/documents/bible_study_memberships/$(existing().locationId + '_' + request.auth.uid)) &&
+        incoming().completedLessonIds is list &&
+        incoming().completedLessonIds.size() <= 100 &&
+        incoming().updatedAt is string &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['completedLessonIds', 'updatedAt']);
+      allow delete: if isSuperAdmin();
+    }
+
+    match /field_workers/{workerUid} {
+      allow get: if isSuperAdmin() ||
+        (isSignedIn() && request.auth.uid == workerUid) ||
+        (isCoordinator() && resource.data.coordinatorUid == request.auth.uid);
+      allow list: if isSuperAdmin() ||
+        (isCoordinator() && resource.data.coordinatorUid == request.auth.uid);
+      allow create: if isSuperAdmin() ||
+        (
+          isCoordinator() &&
+          incoming().uid == workerUid &&
+          incoming().coordinatorUid == request.auth.uid &&
+          incoming().regionIds is list &&
+          incoming().regionIds.size() > 0 &&
+          incoming().regionIds.hasOnly(coordinatorTerritoryIds())
+        );
+      allow update: if isSuperAdmin() ||
+        (
+          isCoordinator() &&
+          existing().coordinatorUid == request.auth.uid &&
+          incoming().uid == workerUid &&
+          incoming().coordinatorUid == request.auth.uid &&
+          incoming().regionIds is list &&
+          incoming().regionIds.size() > 0 &&
+          incoming().regionIds.hasOnly(coordinatorTerritoryIds())
+        );
+      allow delete: if isSuperAdmin();
+    }
+
+    match /coordinator_message_threads/{threadId} {
+      allow get, list: if canAccessCoordinatorMessageThread(resource.data);
+      allow create: if isFieldWorker() &&
+        incoming().workerUid == request.auth.uid &&
+        incoming().regionId is string &&
+        threadId == incoming().workerUid + '__' + incoming().regionId + '__' + incoming().coordinatorUid &&
+        incoming().regionName is string &&
+        incoming().workerName is string &&
+        incoming().coordinatorName is string &&
+        incoming().coordinatorUid is string &&
+        incoming().lastMessage is string &&
+        incoming().lastMessage.size() > 0 &&
+        incoming().lastMessage.size() <= 2000 &&
+        incoming().lastMessageId is string &&
+        incoming().createdAt == request.time &&
+        incoming().lastMessageAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().keys().hasOnly([
+          'workerUid',
+          'workerName',
+          'coordinatorUid',
+          'coordinatorName',
+          'regionId',
+          'regionName',
+          'lastMessage',
+          'lastMessageId',
+          'lastMessageAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        canAccessCoordinatorMessageThread(incoming()) &&
+        messageMatchesThread(threadId, incoming());
+      allow update: if canAccessCoordinatorMessageThread(existing()) &&
+        canAccessCoordinatorMessageThread(incoming()) &&
+        (
+          threadId == existing().workerUid + '__' + existing().regionId + '__' + existing().coordinatorUid ||
+          threadId == existing().workerUid + '__' + existing().regionId
+        ) &&
+        incoming().workerUid == existing().workerUid &&
+        incoming().workerName == existing().workerName &&
+        incoming().coordinatorUid == existing().coordinatorUid &&
+        incoming().coordinatorName == existing().coordinatorName &&
+        incoming().regionId == existing().regionId &&
+        incoming().regionName == existing().regionName &&
+        incoming().lastMessage is string &&
+        incoming().lastMessage.size() > 0 &&
+        incoming().lastMessage.size() <= 2000 &&
+        incoming().lastMessageId is string &&
+        incoming().lastMessageId != existing().lastMessageId &&
+        incoming().lastMessageAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'lastMessage',
+          'lastMessageId',
+          'lastMessageAt',
+          'updatedAt'
+        ]) &&
+        messageMatchesThread(threadId, incoming());
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        function parentThread() {
+          return get(/databases/$(database)/documents/coordinator_message_threads/$(threadId)).data;
+        }
+
+        function afterParentThread() {
+          return getAfter(/databases/$(database)/documents/coordinator_message_threads/$(threadId)).data;
+        }
+
+        allow get, list: if exists(/databases/$(database)/documents/coordinator_message_threads/$(threadId)) &&
+          canAccessCoordinatorMessageThread(parentThread());
+        allow create: if canAccessCoordinatorMessageThread(afterParentThread()) &&
+          request.resource.data.keys().hasOnly(['senderUid', 'senderRole', 'body', 'createdAt']) &&
+          request.resource.data.keys().hasAll(['senderUid', 'senderRole', 'body', 'createdAt']) &&
+          request.resource.data.senderUid == request.auth.uid &&
+          request.resource.data.senderRole == effectiveRole() &&
+          request.resource.data.body is string &&
+          request.resource.data.body.size() > 0 &&
+          request.resource.data.body.size() <= 2000 &&
+          request.resource.data.createdAt == request.time &&
+          afterParentThread().lastMessageId == messageId;
+        allow update, delete: if false;
+      }
+    }
+
+    // Archived directory records are visible only to super admins.
+    match /member_archive/{memberId} {
+      allow read: if isSuperAdmin();
+      allow create, update: if isSuperAdmin() &&
+        request.resource.data.memberId == memberId &&
+        request.resource.data.member is map &&
+        request.resource.data.member.memberId == memberId &&
+        request.resource.data.archivedBy == request.auth.uid &&
+        request.resource.data.archivedAt is string &&
+        request.resource.data.keys().hasOnly([
+          'memberId',
+          'member',
+          'archivedAt',
+          'archivedBy',
+          'archivedRole',
+          'appointedTerritory'
+        ]) &&
+        (
+          !('archivedRole' in request.resource.data) ||
+          request.resource.data.archivedRole in ['SUPER_ADMIN', 'COORDINATOR', 'STAFF', 'MEMBER']
+        ) &&
+        (
+          !('appointedTerritory' in request.resource.data) ||
+          (request.resource.data.appointedTerritory is string &&
+            request.resource.data.appointedTerritory.size() <= 256)
+        );
+      allow delete: if isSuperAdmin();
+    }
+
+    // Members Directory & 300k Evangelist Registry
+    match /members/{memberId} {
+      allow get: if isSignedIn() && (
+        isDirectoryStaff() ||
+        (request.auth.token.email is string &&
+          resource.data.personalInfo.email == request.auth.token.email) ||
+        ownsCoordinatorMember(resource.data)
+      );
+      allow list: if isDirectoryStaff() || ownsCoordinatorMember(resource.data);
+      allow create: if isDirectoryStaff() || (
+        incoming().memberId == memberId &&
+        isScopedCoordinator() &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdTerritoryId is string &&
+        coordinatorHasTerritory(incoming().createdTerritoryId) &&
+        incoming().createdTerritory ==
+          get(/databases/$(database)/documents/coordinator_territories/$(incoming().createdTerritoryId)).data.name &&
+        incoming().membershipType in ['STAFF', '300K_WORKER'] &&
+        incoming().growthStage in ['Discipleship Worker', 'Ordained Leader']
+      ) || (
+        incoming().memberId == memberId &&
+        isScopedCoordinator() &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdTerritoryId is string &&
+        coordinatorHasTerritory(incoming().createdTerritoryId) &&
+        incoming().createdTerritory ==
+          get(/databases/$(database)/documents/coordinator_territories/$(incoming().createdTerritoryId)).data.name &&
+        incoming().membershipType == 'MEMBER' &&
+        incoming().growthStage == 'New Believer'
+      ) || (
+        isFieldWorker() &&
+        incoming().memberId == memberId &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdTerritoryId is string &&
+        fieldWorkerHasTerritory(incoming().createdTerritoryId) &&
+        exists(/databases/$(database)/documents/coordinator_territories/$(incoming().createdTerritoryId)) &&
+        incoming().createdTerritory ==
+          get(/databases/$(database)/documents/coordinator_territories/$(incoming().createdTerritoryId)).data.name &&
+        incoming().membershipType == 'MEMBER' &&
+        incoming().growthStage == 'New Believer'
+      ) || (
+        isSignedIn() &&
+        request.auth.uid == memberId &&
+        incoming().memberId == memberId &&
+        incoming().accountType == 'CHURCH_MEMBER' &&
+        getAfter(/databases/$(database)/documents/user_profiles/$(memberId)).data.accountType == 'CHURCH_MEMBER' &&
+        incoming().personalInfo.email == request.auth.token.email &&
+        incoming().membershipType == 'MEMBER' &&
+        incoming().keys().hasOnly([
+          'memberId',
+          'accountType',
+          'personalInfo',
+          'location',
+          'membershipType',
+          'status',
+          'growthStage',
+          'familyId',
+          'familyRole',
+          'ministryGroups',
+          'baptismStatus',
+          'givingYTD',
+          'currency',
+          'createdAt'
+        ])
+      );
+      allow update: if isDirectoryStaff() || (
+        incoming().memberId == memberId &&
+        ownsCoordinatorMember(existing()) &&
+        ownsCoordinatorMember(incoming()) &&
+        coordinatorHasTerritory(incoming().createdTerritoryId) &&
+        incoming().membershipType in ['STAFF', '300K_WORKER'] &&
+        incoming().growthStage in ['Discipleship Worker', 'Ordained Leader'] &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'growthStage',
+          'assignedSquadId'
+        ])
+      );
+      allow delete: if isSuperAdmin();
+    }
+
+    // 1 Billion Souls Harvest Records (Restricted Operations)
+    match /soul_harvests/{harvestId} {
+      allow get: if isSuperAdmin() ||
+        (
+          resource.data.regionId is string &&
+          (coordinatorHasTerritory(resource.data.regionId) ||
+            fieldWorkerHasTerritory(resource.data.regionId))
+        ) ||
+        (isSignedIn() && resource.data.workerId == request.auth.uid);
+      allow list: if isSuperAdmin() ||
+        (
+          resource.data.regionId is string &&
+          coordinatorHasTerritory(resource.data.regionId)
+        ) ||
+        (
+          isFieldWorker() &&
+          resource.data.workerId == request.auth.uid &&
+          resource.data.regionId is string &&
+          fieldWorkerHasTerritory(resource.data.regionId)
+        );
+      allow create: if isSignedIn() &&
+        isValidSoulReport(harvestId, incoming()) &&
+        incoming().workerId == request.auth.uid &&
+        incoming().regionId is string &&
+        exists(/databases/$(database)/documents/coordinator_territories/$(incoming().regionId)) &&
+        incoming().regionName ==
+          get(/databases/$(database)/documents/coordinator_territories/$(incoming().regionId)).data.name &&
+        (
+          (isSuperAdmin() &&
+            incoming().submittedByRole == 'SUPER_ADMIN' &&
+            incoming().status in ['VERIFIED', 'FLAGGED_DUPLICATE']) ||
+          (coordinatorHasTerritory(incoming().regionId) &&
+            incoming().submittedByRole == 'COORDINATOR' &&
+            incoming().status in ['VERIFIED', 'FLAGGED_DUPLICATE']) ||
+          workerReportInAssignedTerritory(incoming())
+        );
+      allow update: if isSuperAdmin() ||
+        (
+          coordinatorHasTerritory(resource.data.regionId) &&
+          incoming().diff(resource.data).affectedKeys().hasOnly(['status']) &&
+          incoming().status in ['VERIFIED', 'FLAGGED_DUPLICATE', 'PENDING_REVIEW']
+        );
+      allow delete: if isSuperAdmin();
+    }
+
+    // Sensitive Financial Transactions & Giving Records (Strictly Super Admin & Donor)
+    match /transactions/{transactionId} {
+      allow get: if isSuperAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow list: if isSuperAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      // Payment records must only be written by a trusted server after provider verification.
+      allow create, update, delete: if false;
+    }
+
+    // Squads Information
+    match /squads/{squadId} {
+      allow read: if isSignedIn();
+      allow create, update: if isCoordinator();
+      allow delete: if isSuperAdmin();
+    }
+  }
+}
