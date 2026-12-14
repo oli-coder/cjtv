@@ -64,3 +64,4 @@ To grant the initial super admin claim, run `node grant-admin.cjs "USER UID INSI
 ## Release status
 
 Online giving and bookstore checkout are intentionally disabled until a real payment provider is integrated and its server-side payment verification is deployed. The current app still uses sample content and browser-local storage for most records; it is not yet a shared production church database. Coordinator-created directory records and new soul-harvest reports are stored in Firestore, but existing sample and local records are not automatically migrated. The deployment map and squad metrics remain sample content. Do not treat sample member, event, or transaction data as real records. Configure and verify Firebase Auth, deploy Firestore rules, role provisioning, and production data migration before inviting users.
+# cjtv
